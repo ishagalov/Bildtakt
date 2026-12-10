@@ -8,7 +8,7 @@ struct Deck: Codable, Identifiable { var id: String; var name: String; var index
 struct Position: Equatable { var deck: String; var cue: String; var label: String }
 struct Show: Codable { var decks: [Deck]; var host: String; var transitionDefaults: [String:Double]? = nil }
 @MainActor final class Engine: ObservableObject {
- @Published var host = "http://127.0.0.1:8080" { didSet { if oldValue != host { connectionEpoch += 1; online = false; stopFollow(); stopActions(); live = nil } } }
+ @Published var host = UserDefaults.standard.string(forKey:"Bildtakt.connection.host") ?? "http://127.0.0.1:8080" { didSet { if oldValue != host { connectionEpoch += 1; online = false; stopFollow(); stopActions(); live = nil; localSuspended = false; failures = 0 } } }
  @Published var decks: [Deck] = []
  @Published var chosen = ""
  @Published var selected: String? = nil
@@ -18,6 +18,52 @@ struct Show: Codable { var decks: [Deck]; var host: String; var transitionDefaul
  @Published var online = false
  @Published var busy = false
  private var polling = false
+ private var failures = 0
+ private var localTerminationObserver: NSObjectProtocol?
+ private var localLaunchObserver: NSObjectProtocol?
+ private var localSuspended = false
+ private let session: URLSession = {
+  let config = URLSessionConfiguration.ephemeral
+  config.timeoutIntervalForRequest = 2
+  config.timeoutIntervalForResource = 3
+  config.httpMaximumConnectionsPerHost = 2
+  config.waitsForConnectivity = false
+  return URLSession(configuration: config)
+ }()
+ var isLocal: Bool { ["localhost", "127.0.0.1", "::1"].contains(URL(string:host)?.host?.lowercased() ?? "") }
+ func arenaApplication(_ notification: Notification) -> Bool {
+  guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return false }
+  let name = (app.localizedName ?? "").lowercased()
+  let bundle = (app.bundleIdentifier ?? "").lowercased()
+  return name == "arena" || name.contains("resolume arena") || (bundle.contains("resolume") && bundle.contains("arena"))
+ }
+ func disconnect() {
+  connectionEpoch += 1; online = false; stopFollow(); stopActions(); feedbackArmed = false
+  occupiedLayers = [:]; status = "Arena disconnected — playback state unknown"
+ }
+ func stopPolling() { pollTask?.cancel(); pollTask = nil; disconnect(); session.getAllTasks { tasks in tasks.forEach { $0.cancel() } } }
+ func applyConnection(host newHost:String, osc newPort:String) async throws {
+  guard !busy,!locked,!muted else { throw URLError(.resourceUnavailable) }
+  connectionEpoch += 1; busy = true
+  defer { busy = false }
+  host = newHost; oscPort = newPort; localSuspended = false; failures = 0
+  UserDefaults.standard.set(newHost,forKey:"Bildtakt.connection.host")
+  UserDefaults.standard.set(newPort,forKey:"Bildtakt.connection.oscPort")
+  do { try await refresh(); online = true; status = "Connected" }
+  catch { online = false; status = "Connection failed: \(error.localizedDescription)"; throw error }
+ }
+ func watchLocalArena() {
+  guard localTerminationObserver == nil else { return }
+  let center = NSWorkspace.shared.notificationCenter
+  localTerminationObserver = center.addObserver(forName:NSWorkspace.didTerminateApplicationNotification,object:nil,queue:.main) { [weak self] notification in
+   Task { @MainActor in guard let self, self.isLocal, self.arenaApplication(notification) else { return }; self.localSuspended = true; self.disconnect() }
+  }
+  localLaunchObserver = center.addObserver(forName:NSWorkspace.didLaunchApplicationNotification,object:nil,queue:.main) { [weak self] notification in
+   Task { @MainActor in guard let self, self.isLocal, self.arenaApplication(notification) else { return }; self.localSuspended = false; self.failures = 0 }
+  }
+ }
+ func resumeConnection() { localSuspended = false; failures = 0; start() }
+
  private var connectionEpoch = 0
  static let standby = "__bildtakt_standby__"
  @Published var locked = false
@@ -36,7 +82,7 @@ struct Show: Codable { var decks: [Deck]; var host: String; var transitionDefaul
  }
  func topOccupiedLayer(_ column:Int) -> Int? { occupiedLayers[column]?.max() }
  @Published var speed: Double = 1
- @Published var oscPort = "7000"
+ @Published var oscPort = UserDefaults.standard.string(forKey:"Bildtakt.connection.oscPort") ?? "7000"
  @Published var showStarted: Date?
  @Published var elapsed: TimeInterval = 0
  private var transitionDefaults: [String:Double] = [:]
@@ -74,7 +120,10 @@ struct Show: Codable { var decks: [Deck]; var host: String; var transitionDefaul
  func request(_ path: String, method: String = "GET", body: Data? = nil) async throws -> Data {
   guard let url = URL(string: host.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/api/v1" + path) else { throw URLError(.badURL) }
   var req = URLRequest(url: url, timeoutInterval: 3); req.httpMethod = method; req.httpBody = body; if body != nil { req.setValue("application/json", forHTTPHeaderField: "Content-Type") }
-  let (data,response) = try await URLSession.shared.data(for: req)
+  try Task.checkCancellation()
+  guard !(isLocal && localSuspended) else { throw URLError(.notConnectedToInternet) }
+  let (data,response) = try await session.data(for: req)
+  try Task.checkCancellation()
   guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { throw URLError(.badServerResponse) }; return data
  }
  func object(_ data: Data) throws -> [String:Any] { guard let obj = try JSONSerialization.jsonObject(with: data) as? [String:Any] else { throw URLError(.cannotParseResponse) }; return obj }
@@ -107,8 +156,36 @@ struct Show: Codable { var decks: [Deck]; var host: String; var transitionDefaul
   if changed || !online { stopFollow(); stopActions(); next = current?.cues.first(where: {$0.skip != true})?.id; selected = Self.standby; if !online { live = nil } }
   else { if let n = next, !(current?.cues ?? []).contains(where: {$0.id == n && $0.skip != true}) { next = current?.cues.first(where: {$0.skip != true})?.id }; if let sel = selected, sel != Self.standby, !cols.contains(where: {$0.id == sel}) { selected = next ?? Self.standby } }
  }
- func start() { guard pollTask == nil else { return }; pollTask = Task { while !Task.isCancelled { if !busy && !polling { polling = true; let epoch = connectionEpoch; do { if !online || decks.isEmpty { try await refresh() } else { let obj = try object(await request("/composition")); let (ds,activeID,cols) = try parse(obj); guard epoch == connectionEpoch else { throw CancellationError() }; if !busy && activeID == chosen { feedback(obj,deck:activeID) }; if !busy && (activeID != chosen || ds.map({$0.id+"|"+$0.name}) != decks.map({$0.id+"|"+$0.name}) || cols.map({$0.id}) != current?.cues.map({$0.id})) { busy = true; do { try await refresh(); busy = false } catch { busy = false; throw error } } }; if epoch == connectionEpoch && !busy { if !online { status = "Connected" }; online = true } } catch { if epoch == connectionEpoch && !busy { online = false; status = "Arena unavailable: \(error.localizedDescription)"; stopFollow(); stopActions() } }; polling = false }; try? await Task.sleep(for:.seconds(2)) } } }
- func sync() { guard !busy,!polling,!locked else { return }; connectionEpoch += 1; busy = true; Task { defer { busy = false }; do { try await refresh(); online = true; status = "Synchronized" } catch { online = false; status = "Sync failed: \(error.localizedDescription)" } } }
+ func start() {
+  watchLocalArena()
+  guard pollTask == nil else { return }
+  pollTask = Task { [weak self] in
+   while !Task.isCancelled {
+    guard let self else { return }
+    if !(self.isLocal && self.localSuspended), !self.busy && !self.polling {
+     self.polling = true
+     let epoch = self.connectionEpoch
+     do {
+      if !self.online || self.decks.isEmpty { try await self.refresh() }
+      else {
+       let obj = try self.object(await self.request("/composition")); let (ds,activeID,cols) = try self.parse(obj)
+       guard epoch == self.connectionEpoch, !Task.isCancelled else { throw CancellationError() }
+       if !self.busy && activeID == self.chosen { self.feedback(obj,deck:activeID) }
+       if !self.busy && (activeID != self.chosen || ds.map({$0.id+"|"+$0.name}) != self.decks.map({$0.id+"|"+$0.name}) || cols.map({$0.id}) != self.current?.cues.map({$0.id})) { try await self.refresh() }
+      }
+      if epoch == self.connectionEpoch && !self.busy && !Task.isCancelled { if !self.online { self.status = "Connected" }; self.online = true; self.failures = 0 }
+     } catch {
+      if epoch == self.connectionEpoch && !self.busy && !Task.isCancelled { self.failures = min(4,self.failures+1); self.online = false; self.status = "Arena unavailable: \(error.localizedDescription)"; self.stopFollow(); self.stopActions(); self.feedbackArmed = false; self.occupiedLayers = [:] }
+     }
+     self.polling = false
+    }
+    let delay = self.online ? 2 : min(12,2 * (1 << self.failures))
+    do { try await Task.sleep(for:.seconds(delay)) } catch { return }
+   }
+  }
+ }
+
+ func sync() { guard !busy,!polling,!locked else { return }; localSuspended = false; failures = 0; connectionEpoch += 1; busy = true; Task { defer { busy = false }; do { try await refresh(); online = true; status = "Synchronized" } catch { online = false; status = "Sync failed: \(error.localizedDescription)" } } }
  func switchDeck(_ id: String) { guard !busy,online,let target = decks.first(where: {$0.id == id}),id != chosen else { return }; stopFollow(); stopActions(); connectionEpoch += 1; busy = true; Task { defer { busy = false }; do { _ = try await request("/composition/decks/\(target.index)/select",method:"POST"); var confirmed = false; for _ in 0..<20 { let (_,activeID,_) = try parse(object(try await request("/composition"))); if activeID == id { confirmed = true; break }; try await Task.sleep(for:.milliseconds(150)) }; guard confirmed else { throw URLError(.timedOut) }; try await refresh(); guard chosen == id else { throw URLError(.cannotParseResponse) }; next = current?.cues.first(where: {$0.skip != true})?.id; selected = next ?? Self.standby; status = "Deck ready — waiting for GO" } catch { online = false; status = "Deck switch uncertain: \(error.localizedDescription)" } } }
  func fire(_ id: String?) { if id == Self.standby { resetToStandby(); return }; guard !busy,online,let d = current,let id,let cue = d.cues.first(where: {$0.id == id}) else { return }; stopFollow(); stopActions(); connectionEpoch += 1; busy = true; Task { defer { busy = false }; do { let (_,activeID,cols) = try parse(object(try await request("/composition"))); guard activeID == d.id, cols.contains(where: {$0.id == cue.id && $0.column == cue.column}) else { throw URLError(.cannotParseResponse) }; let startsShow = next == cue.id && live == nil && cue.id == d.cues.first(where:{$0.skip != true})?.id; try await prepareActions(cue); _ = try await request("/composition/columns/\(cue.column)/connect",method:"POST"); live = Position(deck:d.id,cue:cue.id,label:"\(d.name) · \(cue.name)"); next = d.cues.drop(while: {$0.id != id}).dropFirst().first(where: {$0.skip != true})?.id; selected = next ?? id; status = "Trigger accepted — output not verified"; if startsShow && showStarted == nil && elapsed == 0 { showStarted = Date() }; feedbackArmed = false; scheduleActions(cue, deck: d.id); if cue.follow > 0, let nextID = next { followDeadline = Date().addingTimeInterval(cue.follow); followTask = Task { do { try await Task.sleep(for:.seconds(cue.follow)); while busy && !Task.isCancelled { try await Task.sleep(for:.milliseconds(25)) }; guard !Task.isCancelled, online, chosen == d.id, next == nextID else { return }; fire(nextID) } catch {} } } } catch { online = false; status = "Trigger uncertain — check Arena" } } }
  func back() { guard let d = current,let l = live,l.deck == d.id,let i = d.cues.firstIndex(where: {$0.id == l.cue}) else { return }; if i == 0 { resetToStandby() } else { fire(d.cues[i-1].id) } }
@@ -129,11 +206,23 @@ struct Show: Codable { var decks: [Deck]; var host: String; var transitionDefaul
   }
   if muted { previousMaster = nil }; muted.toggle(); status = muted ? "Master muted" : "Master restored"
  } catch { status = "Mute uncertain — check Arena" } } }
- func thumbnailURL(_ column: Int, _ layer: Int) -> URL? { URL(string:host.trimmingCharacters(in:CharacterSet(charactersIn:"/")) + "/api/v1/composition/layers/\(layer)/clips/\(column)/thumbnail") }
+ func thumbnailURL(_ column: Int, _ layer: Int) -> URL? { guard online else { return nil }; return URL(string:host.trimmingCharacters(in:CharacterSet(charactersIn:"/")) + "/api/v1/composition/layers/\(layer)/clips/\(column)/thumbnail") }
  func cancelFollow() { stopFollow(); status = "Auto Follow cancelled" }
  func edit(_ change: (inout Cue)->Void) { guard !locked,let di = decks.firstIndex(where: {$0.id == chosen}),let ci = decks[di].cues.firstIndex(where: {$0.id == selected}) else { return }; change(&decks[di].cues[ci]); if let n = next, let d = current, let i = d.cues.firstIndex(where: {$0.id == n}), d.cues[i].skip == true { stopFollow(); next = d.cues.dropFirst(i+1).first(where: {$0.skip != true})?.id } }
  func save() { let p = NSSavePanel(); p.nameFieldStringValue = "Show.bildtakt"; if p.runModal() == .OK,let url = p.url { do { try JSONEncoder().encode(Show(decks:decks,host:host,transitionDefaults:transitionDefaults)).write(to:url,options:.atomic) } catch { status = error.localizedDescription } } }
- func open() { guard !busy,!polling,!locked else { return }; let p = NSOpenPanel(); if p.runModal() == .OK,let url = p.url { do { let show = try JSONDecoder().decode(Show.self,from:Data(contentsOf:url)); cancelFollow(); stopActions(); decks = show.decks; transitionDefaults = show.transitionDefaults ?? [:]; overridden = Set(transitionDefaults.keys); resetClock(); host = show.host; chosen = ""; next = nil; selected = nil; live = nil; online = false } catch { status = error.localizedDescription } } }
+ func open() { _ = openProject() }
+ @discardableResult func openProject() -> Bool {
+  guard !busy,!locked else { return false }
+  connectionEpoch += 1; busy = true; defer { busy = false }
+  let p = NSOpenPanel(); p.allowedContentTypes = [UTType(filenameExtension:"bildtakt") ?? .json]; p.allowsMultipleSelection = false
+  guard p.runModal() == .OK,let url=p.url else { return false }
+  do {
+   let show = try JSONDecoder().decode(Show.self,from:Data(contentsOf:url))
+   cancelFollow(); stopActions(); decks=show.decks; transitionDefaults=show.transitionDefaults ?? [:]; overridden=Set(transitionDefaults.keys); resetClock(); host=show.host
+   chosen=decks.first?.id ?? ""; next=current?.cues.first(where:{$0.skip != true})?.id; selected=Self.standby; live=nil; online=false; occupiedLayers=[:]; feedbackArmed=false; localSuspended=false; failures=0; status="Project loaded — waiting for Arena"; return true
+  } catch { status="Open failed: \(error.localizedDescription)"; return false }
+ }
+
 }
 struct ClipThumb: View {
  let url: URL?; var body: some View { AsyncImage(url:url) { phase in
@@ -143,6 +232,9 @@ struct ClipThumb: View {
 struct Content: View {
  @StateObject var e = Engine()
  @State private var connection = false
+ @State private var workspaceOpen = false
+ @State private var showGuide = false
+ @State private var showConnectionProfile = false
  @StateObject private var shortcuts = ShortcutStore()
  @State private var keyMonitor: Any?
  @State private var showKeys = false
@@ -153,8 +245,34 @@ struct Content: View {
  var cue: Cue? { e.current?.cues.first(where: {$0.id == e.selected}) }
  var upcoming: Cue? { e.current?.cues.first(where: {$0.id == e.next}) }
  let mint = Color(red:0.63,green:0.96,blue:0.85)
- var body: some View { VStack(alignment:.leading,spacing:10) {
-  HStack { Text("Bildtakt").font(.title2.bold()).foregroundStyle(mint); Spacer(); Text(e.online ? "● ONLINE" : "● OFFLINE").foregroundStyle(e.online ? .green : .orange); Button("Open",action:e.open); Button("Save",action:e.save); Toggle("Show Lock",isOn:$e.locked).toggleStyle(.switch); Button { connection.toggle() } label:{ Image(systemName:"gearshape") }.popover(isPresented:$connection) { VStack(alignment:.leading) { Text("Arena server").font(.headline); TextField("OSC port",text:$e.oscPort); TextField("Arena URL",text:$e.host).disabled(e.locked || e.busy || e.muted); Button("Synchronize",action:e.sync).disabled(e.busy || e.locked); Button("Keyboard Shortcuts…") { connection = false; showKeys = true }.disabled(e.locked); Button("Global Transport OSC…") { connection = false; showTransportSettings = true }.disabled(e.locked) }.padding(16).frame(width:380) } }
+ var body: some View { Group {
+  if workspaceOpen { workspace } else { welcome }
+ }.frame(minWidth:850,minHeight:570).preferredColorScheme(.dark)
+ .task { e.start() }
+ .sheet(isPresented:$showConnectionProfile) { ConnectionProfile(engine:e) }
+ .sheet(isPresented:$showGuide) { UserGuide() }
+ .onAppear { installKeys() }
+ .onDisappear { e.stopPolling(); if let keyMonitor { NSEvent.removeMonitor(keyMonitor); self.keyMonitor=nil } }
+ }
+ var welcome: some View {
+  VStack(spacing:16) {
+   Spacer()
+   Image(nsImage:NSApp.applicationIconImage).resizable().scaledToFit().frame(width:116,height:116)
+   Text("Bildtakt").font(.largeTitle.bold()).foregroundStyle(mint)
+   Text("Theatre cue control for Resolume Arena").foregroundStyle(.secondary)
+   Button { workspaceOpen = true } label: { Label("Create from Running Arena",systemImage:"arrow.triangle.2.circlepath").frame(width:280) }.buttonStyle(.borderedProminent).tint(.blue).disabled(!e.online || e.busy)
+   Button { if e.openProject() { workspaceOpen = true } } label: { Label("Open Bildtakt Project",systemImage:"folder").frame(width:280) }
+   Button { showConnectionProfile = true } label: { Label("Arena Connection",systemImage:"network").frame(width:280) }
+   Button { showGuide = true } label: { Label("User Guide",systemImage:"book").frame(width:280) }
+   Text(e.online ? "● Arena available" : "● Waiting for Arena").foregroundStyle(e.online ? .green : .orange)
+   Text(e.host).font(.caption.monospaced()).foregroundStyle(.secondary)
+   Text(e.status).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
+   Spacer()
+   Text("Bildtakt 0.4.0 · Created by Shagalov").font(.caption).foregroundStyle(.secondary)
+  }.frame(maxWidth:.infinity,maxHeight:.infinity).padding(24)
+ }
+ var workspace: some View { VStack(alignment:.leading,spacing:10) {
+  HStack { Text("Bildtakt").font(.title2.bold()).foregroundStyle(mint); Spacer(); Text(e.online ? "● ONLINE" : "● OFFLINE").foregroundStyle(e.online ? .green : .orange); Button("Open",action:e.open); Button("Save",action:e.save); Toggle("Show Lock",isOn:$e.locked).toggleStyle(.switch); Button { connection.toggle() } label:{ Image(systemName:"gearshape") }.popover(isPresented:$connection) { VStack(alignment:.leading) { Text("Workspace").font(.headline); Button("Arena Connection…") { connection = false; showConnectionProfile = true }.disabled(e.locked || e.busy || e.muted); Button("Synchronize",action:e.sync).disabled(e.busy || e.locked); Button("User Guide…") { connection = false; showGuide = true }; Button("Keyboard Shortcuts…") { connection = false; showKeys = true }.disabled(e.locked); Button("Global Transport OSC…") { connection = false; showTransportSettings = true }.disabled(e.locked) }.padding(16).frame(width:380) } }
   HStack { ScrollView(.horizontal,showsIndicators:false) { HStack { ForEach(e.decks) { d in Button(d.name) { e.switchDeck(d.id) }.buttonStyle(.borderedProminent).tint(e.chosen == d.id ? Color.blue : Color.gray.opacity(0.35)).disabled(e.busy || !e.online) } } }; Spacer(); TimelineView(.periodic(from:.now,by:1)) { context in Text(e.clockText(context.date)).monospacedDigit().help("Show running time") }; Button { e.pauseResume() } label: { Image(systemName:e.showStarted == nil ? "play.circle" : "pause.circle") }.help("Start / pause show timer"); Button { e.resetClock() } label:{Image(systemName:"arrow.counterclockwise")}.help("Reset show timer"); Button("CLEAR ALL", action:e.clearAll).font(.caption.bold()).buttonStyle(.bordered).tint(.red).disabled(!e.online || e.busy).help("Disconnect all playing clips; Auto Follow continues") }
   HStack { Text("MASTER SPEED").font(.caption.bold()); Text(String(format:"%.2f×",speedDragging ? speedDraft : e.speed)).monospacedDigit(); Slider(value:Binding(get:{ speedPosition(speedDraft) },set:{ speedDraft = speedAtPosition($0) }),in:0...100,step:0.1,onEditingChanged:{ editing in speedDragging = editing; if !editing { e.setSpeed(speedDraft) } }).frame(width:150).help("Set Master Speed on release"); Button("1×") { speedDraft = 1; e.setSpeed(1) }.help("Reset speed"); Divider().frame(height:18); Button { e.globalDirection(0) } label:{Image(systemName:"play.fill").rotationEffect(.degrees(180))}.help("Global Play Backward"); Button { e.globalDirection(2) } label:{Image(systemName:"pause.fill")}.help("Global Pause"); Button { e.globalDirection(1) } label:{Image(systemName:"play.fill")}.help("Global Play Forward"); Spacer(); Text(advanced ? "ADVANCED" : "BASIC").font(.caption).foregroundStyle(.secondary) }.disabled(!e.online || e.busy)
   Divider()
@@ -166,13 +284,13 @@ struct Content: View {
     if let deadline = e.followDeadline { TimelineView(.periodic(from:.now,by:0.1)) { context in HStack { Text("AUTO FOLLOW").font(.caption.bold()); Spacer(); Text(String(format:"%.1f s",max(0,deadline.timeIntervalSince(context.date)))).font(.title2.monospacedDigit()).foregroundStyle(.yellow); Button("Cancel",action:e.cancelFollow) } } }
    }.padding(4) }.frame(minWidth:420) }
   GeometryReader { bar in HStack(spacing:10) { Button(action:e.muteToggle) { VStack { Text(e.muted ? "UNMUTE" : "MUTE"); Text(shortcuts.label(.mute)).font(.caption2) }.frame(minWidth:75,minHeight:40) }.buttonStyle(.borderedProminent).tint(.red).disabled(!e.online || e.busy); Button(action:e.back) { VStack { Text("BACK").font(.headline); Text(shortcuts.label(.back)).font(.caption2) }.frame(minWidth:135,minHeight:40) }.buttonStyle(.borderedProminent).tint(.gray).disabled(!e.online || e.busy); Button { e.fire(e.next) } label: { VStack(alignment:.leading,spacing:2) { Text("GO  ·  \(shortcuts.label(.go))").font(.title.bold()); Text(upcoming?.name ?? "End of deck").font(.caption) }.frame(width:max(180,(bar.size.width - 360) * 2 / 3),height:48,alignment:.leading).padding(.horizontal,12) }.buttonStyle(.borderedProminent).tint(.green).disabled(!e.online || e.busy || e.next == nil); Button { e.fire(e.selected) } label:{ VStack { Text("JUMP"); Text(shortcuts.label(.jump)).font(.caption2) }.frame(maxWidth:.infinity,minHeight:40) }.buttonStyle(.borderedProminent).tint(.blue).disabled(!e.online || e.busy || e.selected == nil) } }.frame(height:60)
-  HStack { Text(e.status); Spacer(); Text("Bildtakt 0.3.4") }.font(.caption).foregroundStyle(.secondary)
- }.padding(16).frame(minWidth:850,minHeight:570).preferredColorScheme(.dark).task { e.start() }.sheet(isPresented:$showKeys,onDismiss:{shortcuts.recording=nil; DispatchQueue.main.async { NSApp.keyWindow?.makeFirstResponder(nil) }}) { ShortcutSettings(store:shortcuts) }.sheet(isPresented:$showTransportSettings) { TransportSettings() }.onChange(of:e.speed) { _, value in if !speedDragging { speedDraft = min(10,max(0,value)) } }.onAppear { speedDraft = min(10,max(0,e.speed)); installKeys() }.onDisappear { if let keyMonitor { NSEvent.removeMonitor(keyMonitor); self.keyMonitor=nil } } }
+  HStack { Text(e.status); Spacer(); Text("Bildtakt 0.4.0") }.font(.caption).foregroundStyle(.secondary)
+ }.padding(16).frame(minWidth:850,minHeight:570).preferredColorScheme(.dark).sheet(isPresented:$showKeys,onDismiss:{shortcuts.recording=nil; DispatchQueue.main.async { NSApp.keyWindow?.makeFirstResponder(nil) }}) { ShortcutSettings(store:shortcuts) }.sheet(isPresented:$showTransportSettings) { TransportSettings() }.onChange(of:e.speed) { _, value in if !speedDragging { speedDraft = min(10,max(0,value)) } }.onAppear { speedDraft = min(10,max(0,e.speed)) } }
  func installKeys() {
   guard keyMonitor == nil else { return }
   keyMonitor = NSEvent.addLocalMonitorForEvents(matching:.keyDown) { event in
    if let command = shortcuts.recording { if event.isARepeat { return nil }; if event.keyCode == 53 { shortcuts.recording=nil } else { shortcuts.assign(command,event) }; return nil }
-   if showKeys || connection || NSApp.modalWindow != nil || event.window?.firstResponder is NSTextView || event.window?.firstResponder is NSTextField { return event }
+   if !workspaceOpen || showKeys || connection || showConnectionProfile || showGuide || NSApp.modalWindow != nil || event.window?.firstResponder is NSTextView || event.window?.firstResponder is NSTextField { return event }
    guard event.window?.isKeyWindow == true, let command=shortcuts.match(event) else { return event }; if event.isARepeat { return nil }
    switch command { case .go: e.fire(e.next); case .back: e.back(); case .jump: e.fire(e.selected); case .mute: e.muteToggle(); case .up: e.moveSelection(-1); case .down: e.moveSelection(1); case .cancel: e.cancelFollow(); case .clear: e.clearAll() }
    return nil
@@ -190,12 +308,18 @@ struct ActionEditor: View {
  func binding<T>(_ a: CueAction, _ key: WritableKeyPath<CueAction,T>) -> Binding<T> { Binding(get:{a[keyPath:key]},set:{ v in engine.edit { c in if let i = c.actions?.firstIndex(where:{$0.id == a.id}) { c.actions?[i][keyPath:key] = v } } }) }
  var body: some View { DisclosureGroup("Actions (\((cue.actions ?? []).count))") {
   ForEach(cue.actions ?? []) { a in VStack(alignment:.leading,spacing:6) {
-   HStack { Picker("Action",selection:binding(a,\.kind)) { ForEach(CueAction.Kind.allCases.filter { $0 != .countdown || a.kind == .countdown },id:\.self) { Text($0.rawValue).tag($0) } }; Button { engine.edit { $0.actions?.removeAll(where:{$0.id == a.id}) } } label:{ Image(systemName:"trash") } }
-   if a.kind == .transition || a.kind == .seek || a.kind == .playback { Picker("Layer",selection:binding(a,\.layer)) { ForEach(1...max(1,engine.layerCount),id:\.self) { Text("Layer \($0)").tag($0) } } }
-   if a.kind == .osc || a.kind == .seek || a.kind == .playback { TextField("Host (blank = Arena)",text:binding(a,\.destination)); TextField("UDP port",text:binding(a,\.port)) }
-   if a.kind == .osc { TextField("OSC address",text:binding(a,\.address)); Picker("Argument",selection:binding(a,\.argumentType)) { ForEach(["Float","Int","String","None"],id:\.self) { Text($0).tag($0) } }; if a.argumentType != "None" { TextField("Value",text:binding(a,\.argument)) } }
-   else if a.kind == .playback { Picker("Direction",selection:binding(a,\.value)) { Text("Reverse").tag(0.0); Text("Forward").tag(1.0); Text("Pause").tag(2.0) } }
-   else { HStack { Text(a.kind == .seek ? "Position (0–1)" : "Seconds"); TextField("Value",value:binding(a,\.value),format:.number).frame(width:90) } }
+   HStack(alignment:.center,spacing:8) {
+    if a.kind == .transition || a.kind == .seek || a.kind == .playback {
+     Picker("Layer",selection:binding(a,\.layer)) { ForEach(1...max(1,max(engine.layerCount,a.layer)),id:\.self) { Text("Layer \($0)").tag($0) } }.labelsHidden().frame(width:100)
+    } else { Text(a.kind == .osc ? "External" : "Timer").font(.caption).frame(width:100,alignment:.leading) }
+    Picker("Action",selection:binding(a,\.kind)) { ForEach(CueAction.Kind.allCases.filter { $0 != .countdown || a.kind == .countdown },id:\.self) { Text($0.rawValue).tag($0) } }.labelsHidden().frame(minWidth:140)
+    if a.kind == .playback { Picker("Direction",selection:binding(a,\.value)) { Text("Reverse").tag(0.0); Text("Forward").tag(1.0); Text("Pause").tag(2.0) }.labelsHidden().frame(width:90) }
+    else if a.kind != .osc { TextField(a.kind == .seek ? "Position" : "Seconds",value:binding(a,\.value),format:.number).frame(width:72) }
+    Spacer(minLength:0)
+    Button { engine.edit { $0.actions?.removeAll(where:{$0.id == a.id}) } } label:{ Image(systemName:"trash") }.buttonStyle(.borderless)
+   }
+   if a.kind == .osc || a.kind == .seek || a.kind == .playback { HStack { TextField("Host (blank = Arena)",text:binding(a,\.destination)); TextField("UDP port",text:binding(a,\.port)).frame(width:68) } }
+   if a.kind == .osc { HStack { TextField("OSC address",text:binding(a,\.address)); Picker("Argument",selection:binding(a,\.argumentType)) { ForEach(["Float","Int","String","None"],id:\.self) { Text($0).tag($0) } }.labelsHidden().frame(width:82); if a.argumentType != "None" { TextField("Value",text:binding(a,\.argument)).frame(width:72) } } }
    if a.delay != 0 { Text("Legacy delay: \(a.delay) s").font(.caption); Button("Remove delay") { engine.edit { c in if let i = c.actions?.firstIndex(where:{$0.id == a.id}) { c.actions?[i].delay = 0 } } } }; if a.kind == .transition && a.delay == 0 { Text("Applied before column trigger").font(.caption2).foregroundStyle(.secondary) }
   }.padding(8).background(Color.gray.opacity(0.1)).cornerRadius(5) }
   Button("Add Action") { engine.edit { $0.actions = ($0.actions ?? []) + [CueAction()] } }
@@ -325,3 +449,51 @@ struct TransportMappingRow: View {
 func transportAddress(_ key:String) -> String { key == "backward" ? "/composition/backwards" : key == "pause" ? "/composition/paused" : "/composition/forwards" }
 func speedAtPosition(_ p:Double)->Double { p <= 35 ? p/35 : p <= 65 ? 1+(p-35)/30 : 2+(p-65)*8/35 }
 func speedPosition(_ s:Double)->Double { let v=min(10,max(0,s)); return v <= 1 ? v*35 : v <= 2 ? 35+(v-1)*30 : 65+(v-2)*35/8 }
+
+struct ConnectionProfile: View {
+ @ObservedObject var engine: Engine
+ @Environment(\.dismiss) private var dismiss
+ @State private var remote = false
+ @State private var host = "127.0.0.1"
+ @State private var port = "8080"
+ @State private var osc = "7000"
+ @State private var checking = false
+ @State private var result = ""
+ var body: some View {
+  VStack(alignment:.leading,spacing:16) {
+   Text("Arena Connection").font(.title.bold())
+   Text("REST API and OSC connection profile").foregroundStyle(.secondary)
+   Picker("Location",selection:$remote) { Text("Localhost").tag(false); Text("Remote Computer").tag(true) }.pickerStyle(.segmented)
+   Grid(alignment:.leading,horizontalSpacing:12,verticalSpacing:10) {
+    GridRow { Text("Computer IP / Host"); TextField("Host",text:$host).disabled(!remote) }
+    GridRow { Text("Webserver Port"); TextField("8080",text:$port) }
+    GridRow { Text("OSC Input Port"); TextField("7000",text:$osc) }
+   }
+   Text("Enable Webserver / REST API and OSC Input in Arena Preferences. Syphon and physical display capture will be local; remote video monitoring will use NDI in a later version.").font(.caption).foregroundStyle(.secondary)
+   Text(result).font(.caption).foregroundStyle(.secondary)
+   HStack { Button("Defaults") { remote=false; host="127.0.0.1"; port="8080"; osc="7000" }; Spacer(); Button("Close") { dismiss() }; Button(checking ? "Testing…" : "Apply & Test") { apply() }.buttonStyle(.borderedProminent).disabled(checking || engine.busy || engine.locked || engine.muted) }
+  }.padding(24).frame(width:510).onAppear { let u=URL(string:engine.host); host=u?.host ?? "127.0.0.1"; port=String(u?.port ?? 8080); remote = !engine.isLocal; osc=engine.oscPort }
+ }
+ func apply() {
+  let h=remote ? host.trimmingCharacters(in:.whitespacesAndNewlines) : "127.0.0.1"
+  guard let p=Int(port), (1...65535).contains(p),let o=Int(osc),(1...65535).contains(o), !h.isEmpty, !h.contains("/"), !h.contains(" ") else { result="Enter a valid host and ports (1–65535)."; return }
+  var c=URLComponents(); c.scheme="http"; c.host=h; c.port=p
+  guard let url=c.url else { result="Invalid host."; return }
+  checking=true; result="Checking REST API…"
+  Task { @MainActor in
+   defer { checking=false }
+   do { try await engine.applyConnection(host:url.absoluteString,osc:String(o)); result="REST API reachable. OSC delivery must be tested separately." }
+   catch { result="Connection failed: \(error.localizedDescription)" }
+  }
+ }
+}
+struct UserGuide: View {
+ @Environment(\.dismiss) private var dismiss
+ let sections:[(String,String)] = [
+ ("Connection","Enable Arena Webserver / REST API and OSC Input. Choose Localhost or enter the remote server address. Create a workspace from running Arena or open an existing .bildtakt project."),
+ ("Cue list and Decks","GO triggers NEXT; BACK returns to the preceding cue; JUMP triggers SELECTED. Deck selection preserves playback until GO. Cue 000 clears playback and prepares the first cue. Green marks LIVE, blue SELECTED, yellow NEXT."),
+ ("Master controls","MUTE fades composition Master (audio and video) in 0.8 seconds and restores the previous value. CLEAR ALL disconnects clips without canceling Auto Follow. Global Transport requires OSC Input. Master Speed resets with 1×."),
+ ("Advanced actions","View > Advanced View shows per-layer transitions, OSC and clip transport/playback. Actions run in either view. Check saved settings on a rehearsal composition before performing."),
+ ("Before the show","Check the active composition, deck, thumbnails, shortcuts and OSC. Save the project. Test GO, BACK, JUMP and recovery. Live video monitoring and .avc import are planned, not implemented in this release.")]
+ var body: some View { VStack(alignment:.leading,spacing:14) { HStack { Text("Bildtakt User Guide").font(.title2.bold()); Spacer(); Button("Done") { dismiss() } }; ScrollView { VStack(alignment:.leading,spacing:18) { ForEach(sections.indices,id:\.self) { i in Text(sections[i].0).font(.headline); Text(sections[i].1).foregroundStyle(.secondary) } }.frame(maxWidth:.infinity,alignment:.leading) } }.padding(24).frame(width:620,height:460) }
+}

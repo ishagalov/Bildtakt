@@ -11,7 +11,7 @@ mkdir -p Bildtakt.app/Contents/Resources
 cp Assets/Bildtakt.icns Bildtakt.app/Contents/Resources/
 cp Assets/Shagalov.png Bildtakt.app/Contents/Resources/
 /usr/libexec/PlistBuddy -c "Add :CFBundleIconFile string Bildtakt" Bildtakt.app/Contents/Info.plist
-/usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string 0.3.4" Bildtakt.app/Contents/Info.plist
-/usr/libexec/PlistBuddy -c "Add :CFBundleVersion string 8" Bildtakt.app/Contents/Info.plist
+/usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string 0.4.0" Bildtakt.app/Contents/Info.plist
+/usr/libexec/PlistBuddy -c "Add :CFBundleVersion string 9" Bildtakt.app/Contents/Info.plist
 codesign --force --sign - Bildtakt.app
 open Bildtakt.app
