@@ -1,0 +1,6 @@
+.build/
+.swiftpm/
+Bildtakt.app/
+*.dmg
+.DS_Store
+*.bildtakt
