@@ -1,4 +1,4 @@
-# Bildtakt 0.4.0 — Workspace (test release)
+# Bildtakt 0.4.0 — Workspace (user-tested, known shutdown issue)
 
 Native macOS theatre cue control for Resolume Arena. Created by Shagalov · (つ°ヮ°)つ♡
 
@@ -23,4 +23,4 @@ AVC import, recent project list, NDI, Syphon, ScreenCaptureKit, Blackmagic SDK, 
 
 ## Verification
 
-Swift source syntax and shell syntax checked on Linux. Native macOS compilation and Arena integration have not been tested for 0.4.0. In particular test offline project open, reconnect after Arena exit, and GO after reconnect. Never first test a new version on a live performance.
+Swift source syntax and shell syntax checked on Linux. User testing confirmed 15 of 16 checklist items, including offline project opening, automatic connection, reconnect and GO, and the previous 0.3.4 functionality. Known issue: Arena may hang on exit while Bildtakt is open; closing Bildtakt allows Arena to finish exiting. Close Bildtakt first as a workaround. The fully tested 0.3.4 baseline remains available in the `stable/0.3.4` branch. Video monitoring is planned for 0.4.1 and is not included here. Never first test a new version on a live performance.
