@@ -1,4 +1,4 @@
-# Bildtakt 0.4.3 — Preview by projector (test build, not yet tested with Arena)
+# Bildtakt 0.4.3 — Stable
 
 Native macOS theatre cue control for Resolume Arena. Created by Shagalov · (つ°ヮ°)つ♡
 
@@ -23,6 +23,6 @@ AVC import, recent project list, NDI, Syphon, ScreenCaptureKit, Blackmagic SDK, 
 
 ## Verification
 
-0.4.1 builds on macOS 15 and passes 20 automated tests against a simulated Arena. The operator confirmed it with Arena 7.29.0 on 27 December 2026. Arena closed normally three times that day; the 0.4.0 shutdown hang did not return, but its cause was never isolated.
+0.4.3 builds on macOS 15 and passes 26 automated tests against a simulated Arena. The operator confirmed it on 27 December 2026 with Arena 7.29.0 and a large three-projector composition. GO is usually accepted in 1–2 ms, at most 101 ms were seen in 0.4.2. Arena closed normally; the cause of the 0.4.0 shutdown hang was never isolated.
 
-Not measured yet: GO latency on a large composition, a remote Arena, long runs and Intel Macs. Rehearse with your own composition before a performance. The previous stable version is 0.3.4 on `stable/0.3.4`.
+Not measured yet: a remote Arena, long runs and Intel Macs. Rehearse with your own composition before a performance. Earlier stable versions: 0.4.1 on `stable/0.4.1`, 0.3.4 on `stable/0.3.4`.
