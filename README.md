@@ -1,4 +1,4 @@
-# Bildtakt 0.4.2 — Faster GO (test build, not yet tested with Arena)
+# Bildtakt 0.4.3 — Preview by projector (test build, not yet tested with Arena)
 
 Native macOS theatre cue control for Resolume Arena. Created by Shagalov · (つ°ヮ°)つ♡
 

@@ -30,6 +30,11 @@ import UniformTypeIdentifiers
  @Published var countdownDeadline: Date?
  @Published var layerCount = 0
  @Published var occupiedLayers: [Int: [Int]] = [:]
+ /// Layer groups in Arena's order. Empty if the composition has no groups.
+ @Published var groups: [PreviewGroup] = []
+ /// Clips and ungrouped layers with an active effect, as "layer-column" and "layer".
+ @Published var effectMarks: Set<String> = []
+ @Published var previewOrder: [String] = []
  @Published var speed: Double = 1
  /// Changes when the speed slider must return to the real value.
  @Published var speedReset = 0
@@ -157,18 +162,57 @@ import UniformTypeIdentifiers
   return (decks, decks[active].id, columns)
  }
 
+ /// Every clip, layer and group carries Arena's own Transform. It does not count as an effect.
+ private func hasEffects(_ item: [String: Any]) -> Bool {
+  let effects = (item["video"] as? [String: Any])?["effects"] as? [[String: Any]] ?? []
+  return effects.contains { effect in
+   let bypassed = str(effect["bypassed"])?.lowercased() ?? ""
+   return str(effect["name"])?.lowercased() != "transform" && bypassed != "1" && bypassed != "true"
+  }
+ }
+
+ private func readGroups(_ obj: [String: Any]) {
+  let all = layers(obj).enumerated().map { i, layer in
+   (id: layerKey(layer, i + 1), layer: PreviewLayer(index: i + 1, name: ShowLogic.layerName(str(layer["name"]) ?? "", index: i + 1), hasEffects: hasEffects(layer)))
+  }
+  var used: Set<String> = []
+  var found: [PreviewGroup] = []
+  for (i, group) in (obj["layergroups"] as? [[String: Any]] ?? []).enumerated() {
+   let ids = Set((group["layers"] as? [[String: Any]] ?? []).compactMap { str($0["id"]) })
+   let members = all.filter { ids.contains($0.id) }
+   guard !members.isEmpty else { continue }
+   used.formUnion(members.map(\.id))
+   let name = str(group["name"]) ?? ""
+   found.append(PreviewGroup(id: str(group["id"]) ?? "index-\(i + 1)", name: name.isEmpty ? "Group \(i + 1)" : name.replacingOccurrences(of: "#", with: String(i + 1)), hasEffects: hasEffects(group), layers: members.map(\.layer)))
+  }
+  let rest = all.filter { !used.contains($0.id) }
+  if !found.isEmpty, !rest.isEmpty { found.append(PreviewGroup(id: "ungrouped", name: "No group", layers: rest.map(\.layer))) }
+  if found != groups { groups = found }
+ }
+ var arrangedGroups: [PreviewGroup] { ShowLogic.arranged(groups, order: previewOrder) }
+ func moveGroup(_ id: String, by step: Int) {
+  guard !locked else { return }
+  previewOrder = ShowLogic.moved(arrangedGroups.map(\.id), id, by: step)
+  markDirty()
+ }
+
  private func readClips(_ obj: [String: Any]) {
+  readGroups(obj)
+  var marks: Set<String> = []
   var occupied: [Int: [Int]] = [:]
   var stamps: [String: String] = [:]
   for (i, layer) in layers(obj).enumerated() {
+   if hasEffects(layer) { marks.insert("\(i + 1)") }
    for (j, clip) in (layer["clips"] as? [[String: Any]] ?? []).enumerated() {
     guard let name = str(clip["name"]), !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
     occupied[j + 1, default: []].append(i + 1)
+    if hasEffects(clip) { marks.insert("\(i + 1)-\(j + 1)") }
     if let thumbnail = clip["thumbnail"] as? [String: Any], let stamp = str(thumbnail["last_update"]) {
      stamps["\(i + 1)-\(j + 1)"] = "\(str(clip["id"]) ?? "")-\(stamp)"
     }
    }
   }
+  if marks != effectMarks { effectMarks = marks }
   if stamps != thumbnailStamps { thumbnailStamps = stamps }
   if occupied != occupiedLayers { thumbnailGeneration = UUID(); occupiedLayers = occupied }
  }
@@ -771,7 +815,7 @@ import UniformTypeIdentifiers
  // MARK: Project files
 
  var show: Show {
-  Show(decks: decks, host: host, transitionDefaults: transitionDefaults, overridden: overridden.sorted(), activeDeck: chosen.isEmpty ? nil : chosen)
+  Show(decks: decks, host: host, transitionDefaults: transitionDefaults, overridden: overridden.sorted(), activeDeck: chosen.isEmpty ? nil : chosen, previewOrder: previewOrder.isEmpty ? nil : previewOrder)
  }
  var projectName: String { (projectURL?.deletingPathExtension().lastPathComponent ?? "Untitled") + (isDirty ? " — edited" : "") }
  private var projectType: UTType { UTType(filenameExtension: "bildtakt") ?? .json }
@@ -784,6 +828,8 @@ import UniformTypeIdentifiers
   // Files from 0.4.0 or earlier do not say which layers were changed, so all are restored once.
   overridden = Set(show.overridden ?? Array(transitionDefaults.keys))
   restoring = []
+  previewOrder = show.previewOrder ?? []
+  groups = []; effectMarks = []
   resetClock()
   chosen = decks.first { $0.id == show.activeDeck }?.id ?? decks.first?.id ?? ""
   next = ShowLogic.firstRunnable(current?.cues ?? [])

@@ -141,6 +141,28 @@ final class MockArena: URLProtocol {
   XCTAssertEqual(MockArena.writes, [layer, column + "1/connect", layer, column + "2/connect"])
  }
 
+ func testGroupsAndEffectsAreRead() async {
+  func layer(_ id: Int, clip: String = "", effects: [[String: Any]] = []) -> [String: Any] {
+   ["id": id, "name": ["value": "Layer #"], "clips": [["name": ["value": clip], "video": ["effects": effects]] as [String: Any]]]
+  }
+  let transform: [String: Any] = ["name": "Transform", "bypassed": ["value": false]]
+  let blur: [String: Any] = ["name": "Blur", "bypassed": ["value": false]]
+  let off: [String: Any] = ["name": "Blur", "bypassed": ["value": true]]
+  var value = composition()
+  value["layers"] = [layer(1, clip: "a", effects: [transform]), layer(2, clip: "b", effects: [transform, blur]), layer(3, clip: "c", effects: [off]), layer(4)]
+  let middle: [String: Any] = ["id": 50, "name": ["value": "MIDDLE"], "layers": [["id": 1], ["id": 2]]]
+  let left: [String: Any] = ["id": 60, "name": ["value": "LEFT"], "layers": [["id": 3]]]
+  value["layergroups"] = [middle, left]
+  MockArena.reset(value)
+  let engine = await connected()
+  XCTAssertEqual(engine.groups.map(\.name), ["MIDDLE", "LEFT", "No group"])
+  XCTAssertEqual(engine.groups.map { $0.layers.map(\.index) }, [[1, 2], [3], [4]])
+  XCTAssertEqual(engine.effectMarks, ["2-1"])
+  engine.moveGroup("50", by: 1)
+  XCTAssertEqual(engine.arrangedGroups.map(\.name), ["LEFT", "MIDDLE", "No group"])
+  XCTAssertEqual(engine.show.previewOrder, ["60", "50", "ungrouped"])
+ }
+
  func testGoReadsOnlyItsColumn() async throws {
   MockArena.reset(composition())
   let engine = await connected()

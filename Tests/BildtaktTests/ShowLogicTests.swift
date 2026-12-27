@@ -42,6 +42,23 @@ final class ShowLogicTests: XCTestCase {
   XCTAssertEqual(ShowLogic.columnName("Act #", index: 3), "Act 3")
  }
 
+ func testPreviewOrder() {
+  let groups = ["m", "l", "r"].map { PreviewGroup(id: $0, name: $0, layers: []) }
+  XCTAssertEqual(ShowLogic.arranged(groups, order: []).map(\.id), ["m", "l", "r"])
+  XCTAssertEqual(ShowLogic.moved(["m", "l", "r"], "m", by: 1), ["l", "m", "r"])
+  XCTAssertEqual(ShowLogic.moved(["m", "l", "r"], "m", by: -1), ["m", "l", "r"])
+  XCTAssertEqual(ShowLogic.arranged(groups, order: ["l", "gone", "m"]).map(\.id), ["l", "m", "r"])
+ }
+
+ func testFittedPreviewFillsButNeverExceedsThePane() {
+  let columns = [(clips: 5, empty: 0), (clips: 2, empty: 1), (clips: 3, empty: 0)]
+  let width = ShowLogic.fittedPreviewWidth(width: 700, height: 400, columns: columns)
+  XCTAssertLessThanOrEqual(3 * (width + ShowLogic.previewLabel) + 2 * ShowLogic.previewGap, 700)
+  XCTAssertLessThanOrEqual(5 * (width * 9 / 16 + ShowLogic.previewRowGap) + ShowLogic.previewFooter, 400)
+  XCTAssertGreaterThan(width, 100)
+  XCTAssertEqual(ShowLogic.fittedPreviewWidth(width: 50, height: 50, columns: columns), 40)
+ }
+
  func testActionProblems() {
   var a = CueAction()
   a.value = 11

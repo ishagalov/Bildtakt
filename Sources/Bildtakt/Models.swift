@@ -49,6 +49,11 @@ extension Deck {
  }
 }
 
+/// One layer in the preview. `index` counts through the whole composition, as in Arena's REST addresses.
+struct PreviewLayer: Equatable, Identifiable { var index: Int; var name: String; var hasEffects = false; var id: Int { index } }
+/// A layer group in Arena, bottom layer first. Often one group is one projector.
+struct PreviewGroup: Equatable, Identifiable { var id: String; var name: String; var hasEffects = false; var layers: [PreviewLayer] }
+
 struct Position: Equatable { var deck: String; var cue: String; var label: String }
 
 struct CueAction: Codable, Identifiable {
@@ -99,6 +104,8 @@ struct Show: Codable {
  /// Layers whose transition was overridden by a cue when the file was saved. nil in files from 0.4.0 or earlier.
  var overridden: [String]? = nil
  var activeDeck: String? = nil
+ /// Group IDs from left to right, if the operator rearranged the preview.
+ var previewOrder: [String]? = nil
  var schemaVersion: Int? = Show.currentSchema
 
  static func read(_ data: Data) throws -> Show {

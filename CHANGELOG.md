@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.3 — Preview by projector (test build)
+
+- With layer groups in Arena, the preview shows one column per group, layers stacked as in Arena. The columns start in Arena's order, bottom group first. Arrows move them; the order is saved in the project.
+- An empty layer is a thin line, so every layer keeps its place without taking room.
+- Size slider and Fit All. The choice is remembered on this Mac.
+- `fx` marks active effects on a clip, layer or group. Arena's own Transform is not counted.
+- Layers outside groups have their own column. Compositions without groups keep the single row.
+
 ## 0.4.2 — Faster GO (test build)
 
 - GO no longer downloads the whole composition. Right before the trigger, Bildtakt reads only the cue's own column and checks its ID. The protection against a changed deck or moved column stays.
