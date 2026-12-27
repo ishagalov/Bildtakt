@@ -1,0 +1,21 @@
+name: Build and test
+on:
+  push:
+    branches: ["fix/**", develop]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: swift --version
+      - run: swift test
+      - run: NO_OPEN=1 ./build.command
+      - run: ditto -c -k --keepParent Bildtakt.app Bildtakt.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Bildtakt-test-build
+          path: Bildtakt.zip

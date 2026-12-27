@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.4.1 — Stability
+
+Verification
+- Built on macOS 15 with Swift 6.1.2 (Apple silicon). All 20 automated tests passed against a simulated Arena.
+- Operator test on 27 December 2026 with Arena 7.29.0: works as expected.
+- Arena's log shows three complete shutdowns that day, each within about 0.5 seconds. The cause of the 0.4.0 shutdown hang was never isolated, so keep watching it.
+- Not measured: GO latency on a large composition, remote Arena, long runs, Intel Macs.
+
+Playback safety
+- A short connection loss no longer moves NEXT back to the first cue. One failed poll is tolerated. **This changes a rule set in 0.2.2.**
+- An uncertain trigger keeps NEXT. If Arena did start the column, the next poll recognizes it.
+- Invalid action values are marked in the editor. At GO they stop only that cue, with a reason, and the app stays online.
+- A project is kept when Arena has a different composition open. Playback stays blocked until the operator decides.
+- Hotkeys work only in the main window, never behind a sheet, panel or popover. One main window only.
+- GO works during a Master fade. Refused commands say why.
+- BACK passes over skipped cues.
+- A trigger no longer moves the editor while text is being typed. Esc leaves the text.
+
+Arena
+- Every request closes its connection. Thumbnails use the same path, two at a time. Mitigation for the shutdown hang, not a confirmed fix.
+- Arena > Disconnect releases Arena without closing the show.
+- One composition download per GO instead of two. Parsing no longer runs on the main thread.
+- Clip Playback sends Pause = 1, Forward = 2. The older order can be chosen in Global Transport OSC.
+- New OSC actions start with the configured Arena port. Float values accept a decimal comma.
+
+Master and transitions
+- The level before MUTE survives an interrupted fade and a restart.
+- Layer transition times changed in Arena are respected unless a cue has overridden them.
+
+Projects
+- Save, Save As, New from Arena, unsaved-changes and quit warnings, safety copy of unsaved work.
+- Decks can be viewed offline. The active deck is saved.
+- Column names follow Arena until renamed in Bildtakt. `#` shows the column number.
+- Files from 0.4.0 open. Missing fields take defaults.
+
+Internal
+- Source split into files, unused functions removed, tests and a macOS build workflow added.
+- The build script replaces the old app only after a complete build.
+
 ## 0.4.0 — Workspace (user-tested, known shutdown issue)
 - Welcome screen with existing Dock icon and offline project opening.
 - Persistent local/remote Arena connection settings and REST validation.
