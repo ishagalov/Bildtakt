@@ -4,8 +4,8 @@
 #   UNIVERSAL=1   build for Apple silicon and Intel (needs full Xcode)
 set -euo pipefail
 cd "$(dirname "$0")"
-VERSION="0.4.1"
-BUILD="10"
+VERSION="0.4.2"
+BUILD="11"
 APP="Bildtakt.app"
 STAGE=".build/stage/$APP"
 

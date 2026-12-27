@@ -56,6 +56,8 @@ import UniformTypeIdentifiers
  private var overridden: Set<String> = []
  /// Layers that were told to return to their own time, until Arena reports that time.
  private var restoring: Set<String> = []
+ /// Layer IDs of the last snapshot, in Arena's order.
+ private var layerKeys: [String] = []
  private var observedColumns: Set<String> = []
  private var feedbackArmed = false
  private var offlineNext: [String: String] = [:]
@@ -97,6 +99,26 @@ import UniformTypeIdentifiers
  private func composition() async throws -> [String: Any] {
   try checkAvailable()
   return try await connection.object(endpoint("/composition"))
+ }
+
+ /// Makes sure that the cue's column is still where the last snapshot saw it, right before the trigger.
+ /// Column IDs belong to one deck, so this also covers the deck. Only this column is read: the whole
+ /// composition can be many megabytes and would delay GO.
+ private func confirmColumn(_ cue: Cue, deck: String) async throws {
+  try checkAvailable()
+  if !cue.id.hasPrefix("index-") {
+   do {
+    let column = try await connection.object(endpoint("/composition/columns/\(cue.column)"))
+    if let id = str(column["id"]) {
+     guard id == cue.id else { throw BildtaktError.compositionChanged }
+     return
+    }
+   } catch BildtaktError.http {
+    // This Arena does not answer for a single column. Read the whole composition instead.
+   }
+  }
+  let arena = try parse(try await composition())
+  guard arena.activeID == deck, arena.columns.contains(where: { $0.id == cue.id && $0.column == cue.column }) else { throw BildtaktError.compositionChanged }
  }
 
  // MARK: Reading Arena's response
@@ -149,8 +171,9 @@ import UniformTypeIdentifiers
 
  /// Remembers each layer's own transition time. Layers changed by a cue keep the time from before.
  private func captureDefaults(_ obj: [String: Any]) {
+  layerKeys = layers(obj).enumerated().map { layerKey($0.element, $0.offset + 1) }
   for (i, layer) in layers(obj).enumerated() {
-   let key = layerKey(layer, i + 1)
+   let key = layerKeys[i]
    guard let transition = layer["transition"] as? [String: Any], let seconds = number(transition["duration"]) else { continue }
    guard overridden.contains(key), let own = transitionDefaults[key] else { transitionDefaults[key] = seconds; continue }
    if restoring.contains(key), abs(seconds - own) < 0.01 { restoring.remove(key); overridden.remove(key) }
@@ -233,6 +256,7 @@ import UniformTypeIdentifiers
 
  /// One polling step. Returns the pause before the next one, in seconds.
  func poll() async -> Int {
+  let started = ContinuousClock().now
   if !(isLocal && localSuspended), !busy {
    let epoch = connectionEpoch
    do {
@@ -257,7 +281,11 @@ import UniformTypeIdentifiers
     }
    }
   }
-  if online { return failures > 0 ? 1 : 2 }
+  if online {
+   // A large composition is read less often, so that a poll is rarely in the way of GO.
+   let seconds = started.duration(to: ContinuousClock().now) / Duration.seconds(1)
+   return failures > 0 ? 1 : max(2, min(10, Int((seconds * 10).rounded(.up))))
+  }
   return min(12, 2 * (1 << max(0, failures - 1)))
  }
 
@@ -388,17 +416,17 @@ import UniformTypeIdentifiers
    defer { busy = false }
    var sent = false
    do {
-    let obj = try await composition()
-    let arena = try parse(obj)
-    guard arena.activeID == d.id, arena.columns.contains(where: { $0.id == cue.id && $0.column == cue.column }) else { throw BildtaktError.compositionChanged }
+    let pressed = ContinuousClock().now
+    try await confirmColumn(cue, deck: d.id)
     let startsShow = next == cue.id && live == nil && cue.id == ShowLogic.firstRunnable(d.cues)
-    try await prepareTransitions(cue, obj)
+    try await prepareTransitions(cue)
     sent = true
     try await send("/composition/columns/\(cue.column)/connect", method: "POST")
+    let taken = pressed.duration(to: ContinuousClock().now) / Duration.milliseconds(1)
     live = Position(deck: d.id, cue: cue.id, label: "\(d.name) · \(cue.name)")
     next = ShowLogic.nextRunnable(after: id, in: current?.cues ?? d.cues)
     if !isEditingText { selected = next ?? id }
-    status = "Trigger accepted — output not verified"
+    status = "Trigger accepted in \(Int(taken.rounded())) ms — output not verified"
     if startsShow && clockStart == nil && clockElapsed == .zero { startClock() }
     feedbackArmed = false
     scheduleActions(cue, deck: d.id)
@@ -514,10 +542,8 @@ import UniformTypeIdentifiers
  }
 
  /// Sets this cue's transition times and returns other changed layers to their own time.
- private func prepareTransitions(_ cue: Cue, _ obj: [String: Any]) async throws {
-  captureDefaults(obj)
-  for (i, layer) in layers(obj).enumerated() {
-   let key = layerKey(layer, i + 1)
+ private func prepareTransitions(_ cue: Cue) async throws {
+  for (i, key) in layerKeys.enumerated() {
    if let a = (cue.actions ?? []).last(where: { $0.kind == .transition && $0.delay == 0 && $0.layer == i + 1 }) {
     guard transitionDefaults[key] != nil else { throw BildtaktError.unreadableResponse }
     overridden.insert(key); restoring.remove(key)

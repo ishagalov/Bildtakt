@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.2 — Faster GO (test build)
+
+- GO no longer downloads the whole composition. Right before the trigger, Bildtakt reads only the cue's own column and checks its ID. The protection against a changed deck or moved column stays.
+- The status line shows the time from GO to Arena's reply.
+- Large compositions are polled less often (every 2 to 10 seconds), so that polling rarely gets in the way of GO. Columns started in Arena itself may be recognized later.
+
 ## 0.4.1 — Stability
 
 Verification

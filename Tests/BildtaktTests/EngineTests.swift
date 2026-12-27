@@ -11,6 +11,8 @@ final class MockArena: URLProtocol {
  static func reset(_ value: [String: Any]) { lock.lock(); composition = value; failing = []; log = []; lock.unlock() }
  static func show(_ value: [String: Any]) { lock.lock(); composition = value; lock.unlock() }
  static func fail(_ methods: Set<String>) { lock.lock(); failing = methods; lock.unlock() }
+ static var requests: [String] { lock.lock(); defer { lock.unlock() }; return log }
+ static func clearLog() { lock.lock(); log = []; lock.unlock() }
  static var writes: [String] { lock.lock(); defer { lock.unlock() }; return log.filter { !$0.hasPrefix("GET") } }
 
  override class func canInit(with request: URLRequest) -> Bool { true }
@@ -20,7 +22,10 @@ final class MockArena: URLProtocol {
   Self.lock.lock()
   Self.log.append("\(method) \(request.url?.path ?? "")")
   let fails = Self.failing.contains(method)
-  let body = try? JSONSerialization.data(withJSONObject: Self.composition)
+  var answer = Self.composition
+  let parts = (request.url?.path ?? "").split(separator: "/").map(String.init)
+  if parts.count == 5, parts[3] == "columns", let index = Int(parts[4]), let columns = answer["columns"] as? [[String: Any]], columns.indices.contains(index - 1) { answer = columns[index - 1] }
+  let body = try? JSONSerialization.data(withJSONObject: answer)
   Self.lock.unlock()
   if fails { client?.urlProtocol(self, didFailWithError: URLError(.timedOut)); return }
   let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
@@ -134,6 +139,25 @@ final class MockArena: URLProtocol {
   XCTAssertEqual(MockArena.writes, [layer, column + "1/connect"])
   engine.go(); try await settle(engine)
   XCTAssertEqual(MockArena.writes, [layer, column + "1/connect", layer, column + "2/connect"])
+ }
+
+ func testGoReadsOnlyItsColumn() async throws {
+  MockArena.reset(composition())
+  let engine = await connected()
+  MockArena.clearLog()
+  engine.go(); try await settle(engine)
+  XCTAssertEqual(MockArena.requests, ["GET /api/v1/composition/columns/1", "POST /api/v1/composition/columns/1/connect"])
+  XCTAssertEqual(engine.live?.cue, "101")
+ }
+
+ func testGoIsRefusedWhenAnotherDeckIsActive() async throws {
+  MockArena.reset(composition())
+  let engine = await connected()
+  MockArena.show(composition(deck: 2))
+  engine.go(); try await settle(engine)
+  XCTAssertEqual(MockArena.writes, [])
+  XCTAssertEqual(engine.next, "101")
+  XCTAssertNil(engine.live)
  }
 
  func testClearAllKeepsAutoFollowAndStandbyCancelsIt() async throws {
