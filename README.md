@@ -1,4 +1,4 @@
-# Bildtakt 0.4.1 — Stability (development branch, not yet tested)
+# Bildtakt 0.4.1 — Stable
 
 Native macOS theatre cue control for Resolume Arena. Created by Shagalov · (つ°ヮ°)つ♡
 
@@ -23,6 +23,6 @@ AVC import, recent project list, NDI, Syphon, ScreenCaptureKit, Blackmagic SDK, 
 
 ## Verification
 
-0.4.1 was written without a macOS compiler. Its source passed a syntax parser only. The tests in `Tests` and the workflow in `.github/workflows` have not run yet. Do not use this branch in a performance before the regression list has passed with a test composition.
+0.4.1 builds on macOS 15 and passes 20 automated tests against a simulated Arena. The operator confirmed it with Arena 7.29.0 on 27 December 2026. Arena closed normally three times that day; the 0.4.0 shutdown hang did not return, but its cause was never isolated.
 
-The last operator-tested versions are 0.4.0 on `main` (15 of 16 checks) and 0.3.4 on `stable/0.3.4`. Known issue in 0.4.0: Arena may hang on exit until Bildtakt is closed.
+Not measured yet: GO latency on a large composition, a remote Arena, long runs and Intel Macs. Rehearse with your own composition before a performance. The previous stable version is 0.3.4 on `stable/0.3.4`.

@@ -1,6 +1,12 @@
 # Changelog
 
-## 0.4.1 — Stability (unreleased, not yet compiled or tested)
+## 0.4.1 — Stability
+
+Verification
+- Built on macOS 15 with Swift 6.1.2 (Apple silicon). All 20 automated tests passed against a simulated Arena.
+- Operator test on 27 December 2026 with Arena 7.29.0: works as expected.
+- Arena's log shows three complete shutdowns that day, each within about 0.5 seconds. The cause of the 0.4.0 shutdown hang was never isolated, so keep watching it.
+- Not measured: GO latency on a large composition, remote Arena, long runs, Intel Macs.
 
 Playback safety
 - A short connection loss no longer moves NEXT back to the first cue. One failed poll is tolerated. **This changes a rule set in 0.2.2.**
