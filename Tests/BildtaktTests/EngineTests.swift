@@ -150,6 +150,23 @@ final class MockArena: URLProtocol {
   XCTAssertEqual(engine.live?.cue, "101")
  }
 
+ func testLargeCompositionIsFollowedThroughItsColumns() async throws {
+  MockArena.reset(composition())
+  let engine = await connected()
+  engine.lightPollingThreshold = 0
+  MockArena.show(composition(connected: 3)); MockArena.clearLog()
+  let pause = await engine.poll()
+  XCTAssertEqual(MockArena.requests, (1...4).map { "GET /api/v1/composition/columns/\($0)" })
+  XCTAssertEqual(engine.live?.cue, "103")
+  XCTAssertEqual(engine.next, "104")
+  XCTAssertEqual(pause, 1)
+  // Another deck: the column IDs differ, so the whole composition is read at once.
+  MockArena.show(composition(deck: 2)); _ = await engine.poll()
+  XCTAssertEqual(engine.chosen, "2")
+  XCTAssertEqual(engine.next, "201")
+  XCTAssertEqual(MockArena.writes, [])
+ }
+
  func testGoIsRefusedWhenAnotherDeckIsActive() async throws {
   MockArena.reset(composition())
   let engine = await connected()

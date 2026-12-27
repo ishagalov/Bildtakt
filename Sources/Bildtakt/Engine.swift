@@ -44,6 +44,13 @@ import UniformTypeIdentifiers
  private let recovery: RecoveryStore
  private var connectionEpoch = 0
  private var failures = 0
+ /// Reading a large composition takes time. From this many seconds on, only the columns are read
+ /// every second, and the whole composition only now and then or after a change.
+ var lightPollingThreshold = 0.1
+ private var readSeconds = 0.0
+ private var columnSeconds = 0.0
+ private var needsFullRead = true
+ private var nextFullRead = ContinuousClock().now
  private var busyReason = ""
  private var localSuspended = false
  private var observers: [NSObjectProtocol] = []
@@ -98,7 +105,10 @@ import UniformTypeIdentifiers
  }
  private func composition() async throws -> [String: Any] {
   try checkAvailable()
-  return try await connection.object(endpoint("/composition"))
+  let started = ContinuousClock().now
+  let obj = try await connection.object(endpoint("/composition"))
+  readSeconds = started.duration(to: ContinuousClock().now) / Duration.seconds(1)
+  return obj
  }
 
  /// Makes sure that the cue's column is still where the last snapshot saw it, right before the trigger.
@@ -183,7 +193,14 @@ import UniformTypeIdentifiers
  private func feedback(_ obj: [String: Any], deck: String, baseline: Bool = false) {
   readClips(obj)
   if let v = number(obj["speed"]), v != speed { speed = v }
-  let connected = Set((obj["columns"] as? [[String: Any]] ?? []).compactMap { column -> String? in
+  noteConnected(obj["columns"] as? [[String: Any]] ?? [], deck: deck, baseline: baseline)
+  needsFullRead = false
+  nextFullRead = ContinuousClock().now.advanced(by: .seconds(max(10, min(30, readSeconds * 20))))
+ }
+
+ /// Recognizes a column that was started in Arena itself.
+ private func noteConnected(_ columns: [[String: Any]], deck: String, baseline: Bool = false) {
+  let connected = Set(columns.compactMap { column -> String? in
    let value = str(column["connected"])?.lowercased() ?? ""
    return ["connected", "connected & previewing", "connected and previewing", "3", "4"].contains(value) ? str(column["id"]) : nil
   })
@@ -200,6 +217,24 @@ import UniformTypeIdentifiers
  }
 
  // MARK: Connection
+
+ /// Reads only the columns of the current deck. False if the cue list no longer matches Arena.
+ private func readColumns(_ cues: [Cue], epoch: Int) async throws -> Bool {
+  let started = ContinuousClock().now
+  let columns: [[String: Any]]
+  do {
+   let urls = try cues.map { try endpoint("/composition/columns/\($0.column)") }
+   columns = try await connection.objects(urls) { !busy && epoch == connectionEpoch }
+  } catch BildtaktError.http { return false }
+  guard epoch == connectionEpoch, !busy else { throw CancellationError() }
+  columnSeconds = started.duration(to: ContinuousClock().now) / Duration.seconds(1)
+  for (cue, column) in zip(cues, columns) {
+   guard str(column["id"]) == cue.id else { return false }
+   if cue.renamed == false, ShowLogic.columnName(str(column["name"]) ?? "", index: cue.column) != cue.name { return false }
+  }
+  noteConnected(columns, deck: chosen)
+  return true
+ }
 
  func refresh() async throws {
   let epoch = connectionEpoch
@@ -256,12 +291,14 @@ import UniformTypeIdentifiers
 
  /// One polling step. Returns the pause before the next one, in seconds.
  func poll() async -> Int {
-  let started = ContinuousClock().now
   if !(isLocal && localSuspended), !busy {
    let epoch = connectionEpoch
    do {
     if !online || decks.isEmpty { try await refresh() }
-    else {
+    else if readSeconds >= lightPollingThreshold, !needsFullRead, ContinuousClock().now < nextFullRead,
+            let cues = current?.cues, !cues.isEmpty, !cues.contains(where: { $0.id.hasPrefix("index-") }) {
+     if try await !readColumns(cues, epoch: epoch) { needsFullRead = true; try await refresh() }
+    } else {
      let obj = try await composition()
      let arena = try parse(obj)
      guard epoch == connectionEpoch, !busy else { throw CancellationError() }
@@ -282,11 +319,17 @@ import UniformTypeIdentifiers
    }
   }
   if online {
-   // A large composition is read less often, so that a poll is rarely in the way of GO.
-   let seconds = started.duration(to: ContinuousClock().now) / Duration.seconds(1)
-   return failures > 0 ? 1 : max(2, min(10, Int((seconds * 10).rounded(.up))))
+   if failures > 0 { return 1 }
+   return readSeconds < lightPollingThreshold ? 2 : max(1, min(5, Int((columnSeconds * 5).rounded(.up))))
   }
   return min(12, 2 * (1 << max(0, failures - 1)))
+ }
+
+ /// Reads Arena at once instead of waiting for the next poll.
+ private func pollNow() {
+  needsFullRead = true
+  guard pollTask != nil else { return }
+  pollTask?.cancel(); pollTask = nil; start()
  }
 
  private func loseConnection(_ message: String) {
@@ -434,6 +477,7 @@ import UniformTypeIdentifiers
    } catch {
     // The next poll decides whether Arena is really gone. If the column did start, it is recognized there.
     notice = sent ? "Trigger uncertain — check Arena. NEXT was not moved. \(error.localizedDescription)" : "“\(cue.name)” not sent — \(error.localizedDescription)"
+    if (error as? BildtaktError) == .compositionChanged { pollNow() }
    }
   }
  }
