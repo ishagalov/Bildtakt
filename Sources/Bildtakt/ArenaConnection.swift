@@ -24,15 +24,23 @@ private struct ParsedObject: @unchecked Sendable { let value: [String: Any] }
   request.httpMethod = method
   request.httpBody = body
   if body != nil { request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
+  let (id, session) = openSession()
+  defer { sessions[id] = nil; session.finishTasksAndInvalidate() }
+  return try await fetch(request, in: session)
+ }
+
+ private func openSession() -> (UUID, URLSession) {
   let config = URLSessionConfiguration.ephemeral
   config.timeoutIntervalForRequest = 3
   config.timeoutIntervalForResource = 3
   config.waitsForConnectivity = false
   if let protocolClasses { config.protocolClasses = protocolClasses }
-  let session = URLSession(configuration: config)
-  let id = UUID()
+  let id = UUID(), session = URLSession(configuration: config)
   sessions[id] = session
-  defer { sessions[id] = nil; session.finishTasksAndInvalidate() }
+  return (id, session)
+ }
+
+ private func fetch(_ request: URLRequest, in session: URLSession) async throws -> Data {
   let (data, response) = try await session.data(for: request)
   try Task.checkCancellation()
   guard let http = response as? HTTPURLResponse else { throw BildtaktError.unreadableResponse }
@@ -49,6 +57,20 @@ private struct ParsedObject: @unchecked Sendable { let value: [String: Any] }
   }.value
   try Task.checkCancellation()
   return parsed.value
+ }
+
+ /// Small responses, one after another over one connection. Stops as soon as `proceed` says so.
+ func objects(_ urls: [URL], while proceed: () -> Bool) async throws -> [[String: Any]] {
+  let (id, session) = openSession()
+  defer { sessions[id] = nil; session.finishTasksAndInvalidate() }
+  var result: [[String: Any]] = []
+  for url in urls {
+   guard proceed(), !Task.isCancelled else { throw CancellationError() }
+   let data = try await fetch(URLRequest(url: url, timeoutInterval: 3), in: session)
+   guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw BildtaktError.unreadableResponse }
+   result.append(object)
+  }
+  return result
  }
 
  func cancelAll() {

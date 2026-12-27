@@ -81,6 +81,42 @@ enum ShowLogic {
   name.isEmpty ? "Column \(index)" : name.replacingOccurrences(of: "#", with: String(index))
  }
 
+ static func layerName(_ name: String, index: Int) -> String {
+  name.isEmpty ? "Layer \(index)" : name.replacingOccurrences(of: "#", with: String(index))
+ }
+
+ // MARK: Preview
+
+ /// Groups the operator has placed come first, new groups follow in Arena's order.
+ static func arranged(_ groups: [PreviewGroup], order: [String]) -> [PreviewGroup] {
+  order.compactMap { id in groups.first { $0.id == id } } + groups.filter { !order.contains($0.id) }
+ }
+ static func moved(_ ids: [String], _ id: String, by step: Int) -> [String] {
+  guard let from = ids.firstIndex(of: id), ids.indices.contains(from + step) else { return ids }
+  var result = ids
+  result.swapAt(from, from + step)
+  return result
+ }
+
+ static let previewWidths = 40.0...320.0
+ static let previewLabel = 34.0
+ static let previewGap = 14.0
+ static let previewRowGap = 4.0
+ static let previewStrip = 10.0
+ static let previewFooter = 30.0
+
+ /// The largest thumbnail width at which every column fits. `clips` and `empty` count the rows of each column.
+ static func fittedPreviewWidth(width: Double, height: Double, columns: [(clips: Int, empty: Int)]) -> Double {
+  guard !columns.isEmpty else { return previewWidths.lowerBound }
+  let count = Double(columns.count)
+  var best = (width - (count - 1) * previewGap) / count - previewLabel
+  for column in columns where column.clips > 0 {
+   let rows = height - previewFooter - Double(column.empty) * (previewStrip + previewRowGap)
+   best = min(best, (rows / Double(column.clips) - previewRowGap) * 16 / 9)
+  }
+  return max(previewWidths.lowerBound, min(previewWidths.upperBound, best.rounded(.down)))
+ }
+
  // MARK: Actions
 
  /// The reason why an action cannot run, or nil. `layerCount` 0 means that Arena has not been read yet.

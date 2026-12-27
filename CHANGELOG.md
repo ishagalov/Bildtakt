@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.4.3 — Preview by projector
+
+Operator test on 27 December 2026 with Arena 7.29.0 and a large three-projector composition: works as expected, also after adding a layer group. All 26 automated tests passed. Arena's log shows no crash; it closed twice within about 1.1 seconds.
+
+
+- With layer groups in Arena, the preview shows one column per group, layers stacked as in Arena. The columns start in Arena's order, bottom group first. Arrows move them; the order is saved in the project.
+- An empty layer is a thin line, so every layer keeps its place without taking room.
+- Size slider and Fit All. The choice is remembered on this Mac.
+- `fx` marks active effects on a clip, layer or group. Arena's own Transform is not counted.
+- Layers outside groups have their own column. Compositions without groups keep the single row.
+
+## 0.4.2 — Faster GO
+
+Operator measurement on a large composition: GO is usually accepted in 1–2 ms, at most 101 ms.
+
+- GO no longer downloads the whole composition. Right before the trigger, Bildtakt reads only the cue's own column and checks its ID. The protection against a changed deck or moved column stays.
+- The status line shows the time from GO to Arena's reply.
+- Large compositions: every second Bildtakt reads only the columns. The whole composition is read after a change, and otherwise every 10 to 30 seconds. Columns and decks changed in Arena are recognized within about a second, without slowing GO. New clips and thumbnails may appear later.
+- After a refused GO, Bildtakt reads Arena at once.
+
 ## 0.4.1 — Stability
 
 Verification

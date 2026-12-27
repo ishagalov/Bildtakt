@@ -30,6 +30,11 @@ import UniformTypeIdentifiers
  @Published var countdownDeadline: Date?
  @Published var layerCount = 0
  @Published var occupiedLayers: [Int: [Int]] = [:]
+ /// Layer groups in Arena's order. Empty if the composition has no groups.
+ @Published var groups: [PreviewGroup] = []
+ /// Clips and ungrouped layers with an active effect, as "layer-column" and "layer".
+ @Published var effectMarks: Set<String> = []
+ @Published var previewOrder: [String] = []
  @Published var speed: Double = 1
  /// Changes when the speed slider must return to the real value.
  @Published var speedReset = 0
@@ -44,6 +49,13 @@ import UniformTypeIdentifiers
  private let recovery: RecoveryStore
  private var connectionEpoch = 0
  private var failures = 0
+ /// Reading a large composition takes time. From this many seconds on, only the columns are read
+ /// every second, and the whole composition only now and then or after a change.
+ var lightPollingThreshold = 0.1
+ private var readSeconds = 0.0
+ private var columnSeconds = 0.0
+ private var needsFullRead = true
+ private var nextFullRead = ContinuousClock().now
  private var busyReason = ""
  private var localSuspended = false
  private var observers: [NSObjectProtocol] = []
@@ -56,6 +68,8 @@ import UniformTypeIdentifiers
  private var overridden: Set<String> = []
  /// Layers that were told to return to their own time, until Arena reports that time.
  private var restoring: Set<String> = []
+ /// Layer IDs of the last snapshot, in Arena's order.
+ private var layerKeys: [String] = []
  private var observedColumns: Set<String> = []
  private var feedbackArmed = false
  private var offlineNext: [String: String] = [:]
@@ -96,7 +110,30 @@ import UniformTypeIdentifiers
  }
  private func composition() async throws -> [String: Any] {
   try checkAvailable()
-  return try await connection.object(endpoint("/composition"))
+  let started = ContinuousClock().now
+  let obj = try await connection.object(endpoint("/composition"))
+  readSeconds = started.duration(to: ContinuousClock().now) / Duration.seconds(1)
+  return obj
+ }
+
+ /// Makes sure that the cue's column is still where the last snapshot saw it, right before the trigger.
+ /// Column IDs belong to one deck, so this also covers the deck. Only this column is read: the whole
+ /// composition can be many megabytes and would delay GO.
+ private func confirmColumn(_ cue: Cue, deck: String) async throws {
+  try checkAvailable()
+  if !cue.id.hasPrefix("index-") {
+   do {
+    let column = try await connection.object(endpoint("/composition/columns/\(cue.column)"))
+    if let id = str(column["id"]) {
+     guard id == cue.id else { throw BildtaktError.compositionChanged }
+     return
+    }
+   } catch BildtaktError.http {
+    // This Arena does not answer for a single column. Read the whole composition instead.
+   }
+  }
+  let arena = try parse(try await composition())
+  guard arena.activeID == deck, arena.columns.contains(where: { $0.id == cue.id && $0.column == cue.column }) else { throw BildtaktError.compositionChanged }
  }
 
  // MARK: Reading Arena's response
@@ -125,18 +162,57 @@ import UniformTypeIdentifiers
   return (decks, decks[active].id, columns)
  }
 
+ /// Every clip, layer and group carries Arena's own Transform. It does not count as an effect.
+ private func hasEffects(_ item: [String: Any]) -> Bool {
+  let effects = (item["video"] as? [String: Any])?["effects"] as? [[String: Any]] ?? []
+  return effects.contains { effect in
+   let bypassed = str(effect["bypassed"])?.lowercased() ?? ""
+   return str(effect["name"])?.lowercased() != "transform" && bypassed != "1" && bypassed != "true"
+  }
+ }
+
+ private func readGroups(_ obj: [String: Any]) {
+  let all = layers(obj).enumerated().map { i, layer in
+   (id: layerKey(layer, i + 1), layer: PreviewLayer(index: i + 1, name: ShowLogic.layerName(str(layer["name"]) ?? "", index: i + 1), hasEffects: hasEffects(layer)))
+  }
+  var used: Set<String> = []
+  var found: [PreviewGroup] = []
+  for (i, group) in (obj["layergroups"] as? [[String: Any]] ?? []).enumerated() {
+   let ids = Set((group["layers"] as? [[String: Any]] ?? []).compactMap { str($0["id"]) })
+   let members = all.filter { ids.contains($0.id) }
+   guard !members.isEmpty else { continue }
+   used.formUnion(members.map(\.id))
+   let name = str(group["name"]) ?? ""
+   found.append(PreviewGroup(id: str(group["id"]) ?? "index-\(i + 1)", name: name.isEmpty ? "Group \(i + 1)" : name.replacingOccurrences(of: "#", with: String(i + 1)), hasEffects: hasEffects(group), layers: members.map(\.layer)))
+  }
+  let rest = all.filter { !used.contains($0.id) }
+  if !found.isEmpty, !rest.isEmpty { found.append(PreviewGroup(id: "ungrouped", name: "No group", layers: rest.map(\.layer))) }
+  if found != groups { groups = found }
+ }
+ var arrangedGroups: [PreviewGroup] { ShowLogic.arranged(groups, order: previewOrder) }
+ func moveGroup(_ id: String, by step: Int) {
+  guard !locked else { return }
+  previewOrder = ShowLogic.moved(arrangedGroups.map(\.id), id, by: step)
+  markDirty()
+ }
+
  private func readClips(_ obj: [String: Any]) {
+  readGroups(obj)
+  var marks: Set<String> = []
   var occupied: [Int: [Int]] = [:]
   var stamps: [String: String] = [:]
   for (i, layer) in layers(obj).enumerated() {
+   if hasEffects(layer) { marks.insert("\(i + 1)") }
    for (j, clip) in (layer["clips"] as? [[String: Any]] ?? []).enumerated() {
     guard let name = str(clip["name"]), !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
     occupied[j + 1, default: []].append(i + 1)
+    if hasEffects(clip) { marks.insert("\(i + 1)-\(j + 1)") }
     if let thumbnail = clip["thumbnail"] as? [String: Any], let stamp = str(thumbnail["last_update"]) {
      stamps["\(i + 1)-\(j + 1)"] = "\(str(clip["id"]) ?? "")-\(stamp)"
     }
    }
   }
+  if marks != effectMarks { effectMarks = marks }
   if stamps != thumbnailStamps { thumbnailStamps = stamps }
   if occupied != occupiedLayers { thumbnailGeneration = UUID(); occupiedLayers = occupied }
  }
@@ -149,8 +225,9 @@ import UniformTypeIdentifiers
 
  /// Remembers each layer's own transition time. Layers changed by a cue keep the time from before.
  private func captureDefaults(_ obj: [String: Any]) {
+  layerKeys = layers(obj).enumerated().map { layerKey($0.element, $0.offset + 1) }
   for (i, layer) in layers(obj).enumerated() {
-   let key = layerKey(layer, i + 1)
+   let key = layerKeys[i]
    guard let transition = layer["transition"] as? [String: Any], let seconds = number(transition["duration"]) else { continue }
    guard overridden.contains(key), let own = transitionDefaults[key] else { transitionDefaults[key] = seconds; continue }
    if restoring.contains(key), abs(seconds - own) < 0.01 { restoring.remove(key); overridden.remove(key) }
@@ -160,7 +237,14 @@ import UniformTypeIdentifiers
  private func feedback(_ obj: [String: Any], deck: String, baseline: Bool = false) {
   readClips(obj)
   if let v = number(obj["speed"]), v != speed { speed = v }
-  let connected = Set((obj["columns"] as? [[String: Any]] ?? []).compactMap { column -> String? in
+  noteConnected(obj["columns"] as? [[String: Any]] ?? [], deck: deck, baseline: baseline)
+  needsFullRead = false
+  nextFullRead = ContinuousClock().now.advanced(by: .seconds(max(10, min(30, readSeconds * 20))))
+ }
+
+ /// Recognizes a column that was started in Arena itself.
+ private func noteConnected(_ columns: [[String: Any]], deck: String, baseline: Bool = false) {
+  let connected = Set(columns.compactMap { column -> String? in
    let value = str(column["connected"])?.lowercased() ?? ""
    return ["connected", "connected & previewing", "connected and previewing", "3", "4"].contains(value) ? str(column["id"]) : nil
   })
@@ -177,6 +261,24 @@ import UniformTypeIdentifiers
  }
 
  // MARK: Connection
+
+ /// Reads only the columns of the current deck. False if the cue list no longer matches Arena.
+ private func readColumns(_ cues: [Cue], epoch: Int) async throws -> Bool {
+  let started = ContinuousClock().now
+  let columns: [[String: Any]]
+  do {
+   let urls = try cues.map { try endpoint("/composition/columns/\($0.column)") }
+   columns = try await connection.objects(urls) { !busy && epoch == connectionEpoch }
+  } catch BildtaktError.http { return false }
+  guard epoch == connectionEpoch, !busy else { throw CancellationError() }
+  columnSeconds = started.duration(to: ContinuousClock().now) / Duration.seconds(1)
+  for (cue, column) in zip(cues, columns) {
+   guard str(column["id"]) == cue.id else { return false }
+   if cue.renamed == false, ShowLogic.columnName(str(column["name"]) ?? "", index: cue.column) != cue.name { return false }
+  }
+  noteConnected(columns, deck: chosen)
+  return true
+ }
 
  func refresh() async throws {
   let epoch = connectionEpoch
@@ -237,7 +339,10 @@ import UniformTypeIdentifiers
    let epoch = connectionEpoch
    do {
     if !online || decks.isEmpty { try await refresh() }
-    else {
+    else if readSeconds >= lightPollingThreshold, !needsFullRead, ContinuousClock().now < nextFullRead,
+            let cues = current?.cues, !cues.isEmpty, !cues.contains(where: { $0.id.hasPrefix("index-") }) {
+     if try await !readColumns(cues, epoch: epoch) { needsFullRead = true; try await refresh() }
+    } else {
      let obj = try await composition()
      let arena = try parse(obj)
      guard epoch == connectionEpoch, !busy else { throw CancellationError() }
@@ -257,8 +362,18 @@ import UniformTypeIdentifiers
     }
    }
   }
-  if online { return failures > 0 ? 1 : 2 }
+  if online {
+   if failures > 0 { return 1 }
+   return readSeconds < lightPollingThreshold ? 2 : max(1, min(5, Int((columnSeconds * 5).rounded(.up))))
+  }
   return min(12, 2 * (1 << max(0, failures - 1)))
+ }
+
+ /// Reads Arena at once instead of waiting for the next poll.
+ private func pollNow() {
+  needsFullRead = true
+  guard pollTask != nil else { return }
+  pollTask?.cancel(); pollTask = nil; start()
  }
 
  private func loseConnection(_ message: String) {
@@ -388,17 +503,17 @@ import UniformTypeIdentifiers
    defer { busy = false }
    var sent = false
    do {
-    let obj = try await composition()
-    let arena = try parse(obj)
-    guard arena.activeID == d.id, arena.columns.contains(where: { $0.id == cue.id && $0.column == cue.column }) else { throw BildtaktError.compositionChanged }
+    let pressed = ContinuousClock().now
+    try await confirmColumn(cue, deck: d.id)
     let startsShow = next == cue.id && live == nil && cue.id == ShowLogic.firstRunnable(d.cues)
-    try await prepareTransitions(cue, obj)
+    try await prepareTransitions(cue)
     sent = true
     try await send("/composition/columns/\(cue.column)/connect", method: "POST")
+    let taken = pressed.duration(to: ContinuousClock().now) / Duration.milliseconds(1)
     live = Position(deck: d.id, cue: cue.id, label: "\(d.name) · \(cue.name)")
     next = ShowLogic.nextRunnable(after: id, in: current?.cues ?? d.cues)
     if !isEditingText { selected = next ?? id }
-    status = "Trigger accepted — output not verified"
+    status = "Trigger accepted in \(Int(taken.rounded())) ms — output not verified"
     if startsShow && clockStart == nil && clockElapsed == .zero { startClock() }
     feedbackArmed = false
     scheduleActions(cue, deck: d.id)
@@ -406,6 +521,7 @@ import UniformTypeIdentifiers
    } catch {
     // The next poll decides whether Arena is really gone. If the column did start, it is recognized there.
     notice = sent ? "Trigger uncertain — check Arena. NEXT was not moved. \(error.localizedDescription)" : "“\(cue.name)” not sent — \(error.localizedDescription)"
+    if (error as? BildtaktError) == .compositionChanged { pollNow() }
    }
   }
  }
@@ -514,10 +630,8 @@ import UniformTypeIdentifiers
  }
 
  /// Sets this cue's transition times and returns other changed layers to their own time.
- private func prepareTransitions(_ cue: Cue, _ obj: [String: Any]) async throws {
-  captureDefaults(obj)
-  for (i, layer) in layers(obj).enumerated() {
-   let key = layerKey(layer, i + 1)
+ private func prepareTransitions(_ cue: Cue) async throws {
+  for (i, key) in layerKeys.enumerated() {
    if let a = (cue.actions ?? []).last(where: { $0.kind == .transition && $0.delay == 0 && $0.layer == i + 1 }) {
     guard transitionDefaults[key] != nil else { throw BildtaktError.unreadableResponse }
     overridden.insert(key); restoring.remove(key)
@@ -701,7 +815,7 @@ import UniformTypeIdentifiers
  // MARK: Project files
 
  var show: Show {
-  Show(decks: decks, host: host, transitionDefaults: transitionDefaults, overridden: overridden.sorted(), activeDeck: chosen.isEmpty ? nil : chosen)
+  Show(decks: decks, host: host, transitionDefaults: transitionDefaults, overridden: overridden.sorted(), activeDeck: chosen.isEmpty ? nil : chosen, previewOrder: previewOrder.isEmpty ? nil : previewOrder)
  }
  var projectName: String { (projectURL?.deletingPathExtension().lastPathComponent ?? "Untitled") + (isDirty ? " — edited" : "") }
  private var projectType: UTType { UTType(filenameExtension: "bildtakt") ?? .json }
@@ -714,6 +828,8 @@ import UniformTypeIdentifiers
   // Files from 0.4.0 or earlier do not say which layers were changed, so all are restored once.
   overridden = Set(show.overridden ?? Array(transitionDefaults.keys))
   restoring = []
+  previewOrder = show.previewOrder ?? []
+  groups = []; effectMarks = []
   resetClock()
   chosen = decks.first { $0.id == show.activeDeck }?.id ?? decks.first?.id ?? ""
   next = ShowLogic.firstRunnable(current?.cues ?? [])
